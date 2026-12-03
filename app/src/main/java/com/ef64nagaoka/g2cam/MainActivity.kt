@@ -158,6 +158,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 0.1.25：通知の「OFF」で待機モードがやめになっていたら、チェックを外した画面に描き直す
+        if (renderedStandby != null && renderedStandby != Prefs.standby(this)) render()
         handler.post(refresh)
         // 6 時間に 1 回、開いたときに配布ページを見る
         if (System.currentTimeMillis() - Prefs.lastUpdateCheck(this) > 6 * 3600_000L) checkUpdate(quiet = true)
@@ -318,8 +320,9 @@ class MainActivity : Activity() {
             }
         })
         root.addView(CheckBox(this).apply {
-            text = "G2 カメラを開いたら自動でカメラを開始する（待機モード。通知を出して常駐します）"
+            text = "G2 カメラを開いたら自動でカメラを開始する（待機モード。通知を出して常駐します。通知の「OFF」でもやめられます）"
             isChecked = Prefs.standby(this@MainActivity)
+            renderedStandby = isChecked
             setOnCheckedChangeListener { _, checked ->
                 Prefs.setStandby(this@MainActivity, checked)
                 if (checked) StandbyService.start(this@MainActivity) else StandbyService.stop(this@MainActivity)
@@ -639,7 +642,7 @@ class MainActivity : Activity() {
         handler.postDelayed({ render() }, 300)
     }
 
-    /** 0.1.22：倍率を 1 段変える（通知の「ズーム－／＋」と同じ） */
+    /** 0.1.22：倍率を 1 段変える（画面の －／＋。通知は「ズーム」1 つで次の段へ） */
     private fun onZoomButton(dir: Int) {
         if (!CameraService.running) return
         startService(
@@ -702,6 +705,9 @@ class MainActivity : Activity() {
         if (pm.isIgnoringBatteryOptimizations(packageName)) return
         startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
     }
+
+    /** 画面を描いたときの待機モード（通知の「OFF」で変わったか見るため。0.1.25） */
+    private var renderedStandby: Boolean? = null
 
     private fun render() {
         val pm = getSystemService(PowerManager::class.java)

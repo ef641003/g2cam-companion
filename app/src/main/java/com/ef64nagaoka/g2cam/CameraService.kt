@@ -21,6 +21,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.media.CamcorderProfile
 import android.media.ImageReader
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -108,6 +109,9 @@ class CameraService : LifecycleService(), CameraController {
         const val EXTRA_TRIGGER = "trigger"
         /** コンパニオンの画面・通知からズームを 1 段変える（0.1.22）。extra「dir」に +1 / -1 */
         const val ACTION_ZOOM_STEP = "com.ef64nagaoka.g2cam.ZOOM_STEP"
+
+        /** 通知の「OFF」（0.1.25）：カメラを止め、待機モードもやめる（通知が全部消える） */
+        const val ACTION_OFF = "com.ef64nagaoka.g2cam.OFF"
         const val EXTRA_DIR = "dir"
         /** 本体の画面で遡り録画の設定を変えた */
         const val ACTION_PREROLL_CHANGED = "com.ef64nagaoka.g2cam.PREROLL_CHANGED"
@@ -678,6 +682,13 @@ class CameraService : LifecycleService(), CameraController {
                 shutdownGracefully(cancellable = false)
                 return START_NOT_STICKY
             }
+            ACTION_OFF -> {
+                AppLog.i("通知の「OFF」：カメラを止め、待機モードをやめます")
+                Prefs.setStandby(this, false)
+                StandbyService.stop(this)
+                if (running) shutdownGracefully(cancellable = false) else stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_STOP_RECORDING -> {
                 if (!running) {
                     stopSelf()
@@ -917,10 +928,14 @@ class CameraService : LifecycleService(), CameraController {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        // 0.1.22：通知のボタンは「ズーム－・ズーム＋・録画開始/停止」（通知のボタンは 3 つまで。コンパニオンを止めるのは画面から）
-        fun zoomIntent(code: Int, dir: Int) = PendingIntent.getService(
-            this, code,
-            Intent(this, CameraService::class.java).setAction(ACTION_ZOOM_STEP).putExtra(EXTRA_DIR, dir).putExtra(EXTRA_TRIGGER, "通知"),
+        // 0.1.25：通知のボタンは「ズーム（次の段。最大の次は最小）・録画開始/停止・OFF」（通知のボタンは 3 つまで）
+        val zoomCycle = PendingIntent.getService(
+            this, 4,
+            Intent(this, CameraService::class.java).setAction(ACTION_ZOOM_STEP).putExtra(EXTRA_DIR, 0).putExtra(EXTRA_TRIGGER, "通知"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val off = PendingIntent.getService(
+            this, 6, Intent(this, CameraService::class.java).setAction(ACTION_OFF),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
@@ -931,8 +946,8 @@ class CameraService : LifecycleService(), CameraController {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
         if (camera != null && !cameraIdle) {
-            builder.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_zoom, "ズーム－", zoomIntent(4, -1)).build())
-            builder.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_zoom, "ズーム＋", zoomIntent(5, 1)).build())
+            val label = zoomCycleTarget()?.let { "ズーム→x${LensInfo.fmt(it)}" } ?: "ズーム"
+            builder.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_zoom, label, zoomCycle).build())
         }
         if (recordingNow) {
             val stopRec = PendingIntent.getService(
@@ -943,6 +958,7 @@ class CameraService : LifecycleService(), CameraController {
         } else if (!stopping) {
             builder.addAction(Notification.Action.Builder(android.R.drawable.ic_media_play, "録画開始", startRec).build())
         }
+        builder.addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "OFF", off).build())
         return builder.build()
     }
 
@@ -968,7 +984,7 @@ class CameraService : LifecycleService(), CameraController {
         recordingNow = s != null
         recordingOrigin = s?.opts?.origin
         if (wasRecording != recordingNow) RecordTileService.refresh(this)
-        val key = "$text|${s != null}|$cameraIdle|$stopping"
+        val key = "$text|${s != null}|$cameraIdle|$stopping|${if (camera != null && !cameraIdle) zoomCycleTarget() else null}"
         if (key == lastNotificationText) return
         lastNotificationText = key
         try {
@@ -1365,13 +1381,21 @@ class CameraService : LifecycleService(), CameraController {
             val z = cam.cameraInfo.zoomState.value
             val zoomLo = (range?.lower ?: z?.minZoomRatio ?: 1f).toDouble()
             val zoomHi = (range?.upper ?: z?.maxZoomRatio ?: chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).toDouble()
-            val lenses = LensInfo.lenses(list, zoomLo, zoomHi)
+            val measured = LensInfo.lenses(list, zoomLo, zoomHi)
+            // 0.1.25：レンズごとの情報が無い・読めない端末は、分かっている機種なら望遠の倍率を補う（Xiaomi 18 Pro Max は 3.2 倍）
+            val tele = LensInfo.knownTele(Build.MANUFACTURER, Build.MODEL, marketName())
+            val profile = if (measured.isEmpty()) LensInfo.profileLenses(tele, zoomLo, zoomHi) else emptyList()
+            val lenses = measured.ifEmpty { profile }
             lensList = lenses
             lensCameraId = id
             lensNote = when {
+                profile.isNotEmpty() -> "${LensInfo.describe(lenses)}（機種の情報から）"
                 ids.size < 2 -> "この端末はレンズごとの情報を出していません（光学かデジタルかは分かりません）"
                 lenses.isEmpty() -> "レンズの情報から倍率を出せませんでした"
                 else -> LensInfo.describe(lenses)
+            }
+            if (tele != null && measured.isNotEmpty() && measured.none { abs(it.ratio - tele) <= tele * 0.03 }) {
+                AppLog.i("機種の望遠（x${LensInfo.fmt(tele)}）と、レンズの情報から出した倍率が合いません：${LensInfo.describe(measured)}")
             }
             val raw = list.joinToString(" / ") {
                 "id=${it.id} 焦点 ${it.focalMm}mm・センサー ${fmt1(it.sensorW.toDouble())}x${fmt1(it.sensorH.toDouble())}mm（35mm 判換算 ${it.eq35.roundToInt()}mm）"
@@ -1385,6 +1409,17 @@ class CameraService : LifecycleService(), CameraController {
 
     /** 端末のレンズ（倍率の小さい順。分からなければ空） */
     private fun lensesNow(): List<LensInfo.Lens> = lensList
+
+    /** 端末の市販名（Xiaomi は ro.product.marketname に入っている。読めなければ null） */
+    private fun marketName(): String? = try {
+        val sp = Class.forName("android.os.SystemProperties")
+        val get = sp.getMethod("get", String::class.java)
+        listOf("ro.product.marketname", "ro.product.vendor.marketname", "ro.product.odm.marketname")
+            .map { (get.invoke(null, it) as? String).orEmpty() }
+            .firstOrNull { it.isNotBlank() }
+    } catch (e: Throwable) {
+        null
+    }
 
     /** いまのズームが光学かデジタルか（カメラを閉じていれば「分からない」） */
     private fun zoomStateNow(): LensInfo.ZoomState {
@@ -1981,13 +2016,19 @@ class CameraService : LifecycleService(), CameraController {
         return LensInfo.stepFrom(steps, zoomNow.toDouble(), dir)
     }
 
-    /** コンパニオンの画面・通知から倍率を 1 段変える（0.1.22）。G2 アプリは zoomSeq が増えたのを見て合わせる */
+    /** 通知の「ズーム」で次に行く段（0.1.25）：1 段上。最大なら最小へ戻る。段が 1 つしかなければ null */
+    fun zoomCycleTarget(): Double? {
+        val steps = LensInfo.zoomSteps(zoomMin.toDouble(), zoomMax.toDouble(), lensesNow())
+        return LensInfo.cycleFrom(steps, zoomNow.toDouble())
+    }
+
+    /** コンパニオンの画面・通知から倍率を 1 段変える（0.1.22）。dir = 0 は通知の「ズーム」（次の段・最大の次は最小。0.1.25）。G2 アプリは zoomSeq が増えたのを見て合わせる */
     private fun zoomStep(dir: Int, from: String) {
         if (camera == null) {
             AppLog.w("カメラが開いていないので倍率を変えられません（$from）")
             return
         }
-        val next = nextZoomStep(dir)
+        val next = if (dir == 0) zoomCycleTarget() else nextZoomStep(dir)
         if (next == null) {
             AppLog.i("これ以上${if (dir > 0) "拡大" else "広角に"}できません（x${LensInfo.fmt(zoomNow.toDouble())}）")
             return

@@ -43,7 +43,7 @@ object LensInfo {
     private const val MAIN_TOLERANCE = 1.35
 
     /** 望遠の倍率は、端末がきりのよい値で切り替えることが多いので、近ければ寄せる */
-    private val NICE = doubleArrayOf(1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0)
+    private val NICE = doubleArrayOf(1.5, 2.0, 2.5, 3.0, 3.2, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0)
     private const val NICE_TOLERANCE = 0.06
 
     /** レンズの一覧（倍率の小さい順）。分からなければ空 */
@@ -82,10 +82,41 @@ object LensInfo {
         return if (out.size < 2) emptyList() else out.sortedBy { it.ratio }
     }
 
+    /** 0.1.25：一番近いきりのよい値に寄せる（前は小さい方から先に当たった値。3.13 倍が 3 倍になり、3.2 倍の望遠を取り違えていた） */
     private fun snap(r: Double): Double {
         if (r < 1.2) return r
-        for (n in NICE) if (abs(r - n) <= n * NICE_TOLERANCE) return n
-        return r
+        val n = NICE.filter { abs(r - it) <= it * NICE_TOLERANCE }.minByOrNull { abs(ln(r / it)) }
+        return n ?: r
+    }
+
+    /**
+     * 端末ごとの望遠の倍率（0.1.25）。レンズごとの情報を出さない端末でも、望遠に切り替わる倍率を段に入れるため。
+     * 名前（市販名・機種名）で見分ける。分からなければ null
+     */
+    private val KNOWN_TELE = listOf(
+        // Xiaomi 18 Pro Max：望遠（75mm 相当・3.2 倍）は 3.2 倍から。3 倍は標準レンズのデジタル
+        Regex("18\\s*Pro\\s*Max", RegexOption.IGNORE_CASE) to 3.2,
+    )
+
+    fun knownTele(manufacturer: String?, model: String?, marketName: String?): Double? {
+        if (manufacturer?.contains("xiaomi", ignoreCase = true) != true) return null
+        for ((re, tele) in KNOWN_TELE) {
+            if (listOfNotNull(model, marketName).any { re.containsMatchIn(it) }) return tele
+        }
+        return null
+    }
+
+    /**
+     * 端末がレンズごとの情報を出さないとき、分かっている望遠の倍率からレンズの一覧を作る（0.1.25）。
+     * 超広角はズームの下端（1 未満のとき）、標準は 1 倍。望遠が範囲の外なら作らない
+     */
+    fun profileLenses(tele: Double?, zoomMin: Double, zoomMax: Double): List<Lens> {
+        if (tele == null || tele < zoomMin || tele > zoomMax * 1.001) return emptyList()
+        val out = ArrayList<Lens>()
+        if (zoomMin < 0.95) out.add(Lens("profile-wide", round2(zoomMin), nameOf(zoomMin)))
+        out.add(Lens("profile-main", 1.0, nameOf(1.0)))
+        out.add(Lens("profile-tele", round2(tele), nameOf(tele)))
+        return out
     }
 
     private fun round2(v: Double): Double = (v * 100).roundToInt() / 100.0
@@ -114,9 +145,14 @@ object LensInfo {
     /** G2 アプリと同じズームの段（0.5 / 1 / 2 / 3 / 5 / 10 のうち端末の範囲内） */
     val BASE_STEPS = listOf(0.5, 1.0, 2.0, 3.0, 5.0, 10.0)
 
+    /** レンズの倍率のすぐ下（この割合以内）の基本の段は、レンズの倍率に置き換える（0.1.25） */
+    const val REPLACE_BELOW = 0.10
+
     /**
      * ズームの段（0.1.22。G2 アプリの zoomSteps と同じ決め方）：基本の段のうち範囲内、下端が 0.5 でなければ下端も、
-     * 1 倍は必ず、レンズの倍率（光学の段）は近い段（3% 以内）が無ければ足す
+     * 1 倍は必ず、レンズの倍率（光学の段）は近い段（3% 以内）が無ければ足す。
+     * 0.1.25：少しだけ下の段（10% 以内。3.2 倍の望遠に対する 3 倍など）は、レンズの倍率に置き換える
+     * （その段は標準レンズのデジタルで甘く、すぐ上に光学の段があるため）
      */
     fun zoomSteps(zoomMin: Double, zoomMax: Double, lenses: List<Lens>): List<Double> {
         if (!(zoomMax > zoomMin + 0.01)) return listOf(1.0)
@@ -126,6 +162,7 @@ object LensInfo {
         for (l in lenses) {
             if (l.ratio < zoomMin - 0.001 || l.ratio > zoomMax + 0.001) continue
             if (steps.any { abs(it - l.ratio) <= l.ratio * 0.03 }) continue
+            steps.removeAll { it > 1.0 + 0.001 && it < l.ratio && l.ratio - it <= l.ratio * REPLACE_BELOW }
             steps.add((l.ratio * 100).roundToInt() / 100.0)
         }
         return steps.sorted()
@@ -139,6 +176,12 @@ object LensInfo {
         if (steps.isEmpty() || dir == 0) return null
         val eps = max(0.01, zoom * 0.02)
         return if (dir > 0) steps.firstOrNull { it > zoom + eps } else steps.lastOrNull { it < zoom - eps }
+    }
+
+    /** 通知の「ズーム」の行き先（0.1.25）：1 段上。最大（以上）なら最小へ戻る。段が 1 つ以下なら null */
+    fun cycleFrom(steps: List<Double>, zoom: Double): Double? {
+        if (steps.size < 2) return null
+        return stepFrom(steps, zoom, 1) ?: steps.first()
     }
 
     /** 倍率の表示（0.6 / 1 / 3.5） */

@@ -179,4 +179,67 @@ class LensInfoTest {
         // 浮動小数の誤差（0.9999）でも同じ段とみなす
         assertEquals(2.0, LensInfo.stepFrom(steps, 0.9999, 1)!!, 1e-9)
     }
+
+    // ── 0.1.25：Xiaomi 18 Pro Max（望遠 75mm 相当・3.2 倍から） ──
+
+    @Test
+    fun xiaomiTelephotoIsSnappedTo32NotTo3() {
+        // 標準 24mm 相当・望遠 75mm 相当（75/24 ≒ 3.13）：前は 3 倍に寄せていた。一番近い 3.2 に寄せる
+        val main24 = LensInfo.Physical("0", 6.0f, 8.8f, 6.6f) // 対角 11mm → 23.6mm 相当
+        val tele75 = LensInfo.Physical("4", 13.8f, 6.4f, 4.8f) // 対角 8mm → 74.6mm 相当
+        val uw = LensInfo.Physical("2", 2.0f, 6.4f, 4.8f)
+        val l = LensInfo.lenses(listOf(main24, tele75, uw), 0.6, 120.0)
+        assertEquals(listOf(0.6, 1.0, 3.2), l.map { it.ratio })
+        // 3.04 倍（70mm 相当）は今まで通り 3 倍
+        assertEquals(3.0, LensInfo.lenses(listOf(main, tele, uw), 0.6, 10.0)[2].ratio, 1e-9)
+    }
+
+    @Test
+    fun lensRatioReplacesTheStepJustBelow() {
+        val lenses = listOf(LensInfo.Lens("2", 0.6, "超広角"), LensInfo.Lens("0", 1.0, "標準"), LensInfo.Lens("4", 3.2, "望遠"))
+        // 3 倍（標準のデジタル）は 3.2 倍（望遠そのまま）に置き換える
+        assertEquals(listOf(0.6, 1.0, 2.0, 3.2, 5.0, 10.0), LensInfo.zoomSteps(0.6, 120.0, lenses))
+        // 3.5 倍は 3 倍から離れている（10% より上）ので、今まで通り両方
+        val l35 = listOf(LensInfo.Lens("0", 1.0, "標準"), LensInfo.Lens("4", 3.5, "望遠"))
+        assertEquals(listOf(1.0, 2.0, 3.0, 3.5, 5.0, 10.0), LensInfo.zoomSteps(1.0, 10.0, l35))
+        // 2.2 倍の望遠なら 2 倍を置き換える
+        val l22 = listOf(LensInfo.Lens("0", 1.0, "標準"), LensInfo.Lens("4", 2.2, "望遠"))
+        assertEquals(listOf(1.0, 2.2, 3.0, 5.0, 10.0), LensInfo.zoomSteps(1.0, 10.0, l22))
+    }
+
+    @Test
+    fun knownTelephotoByName() {
+        assertEquals(3.2, LensInfo.knownTele("Xiaomi", "2611FPNFAG", "Xiaomi 18 Pro Max")!!, 1e-9)
+        assertEquals(3.2, LensInfo.knownTele("Xiaomi", "Xiaomi 18 Pro Max", null)!!, 1e-9)
+        assertEquals(3.2, LensInfo.knownTele("xiaomi", "x", "XIAOMI 18 PRO  MAX")!!, 1e-9)
+        assertNull(LensInfo.knownTele("Xiaomi", "2611FPNFAG", "Xiaomi 18"))
+        assertNull(LensInfo.knownTele("Xiaomi", "x", "Xiaomi 18 Pro"))
+        assertNull(LensInfo.knownTele("vivo", "V2xxx", "18 Pro Max"))
+        assertNull(LensInfo.knownTele(null, null, null))
+    }
+
+    @Test
+    fun profileLensesWhenTheDeviceHidesThem() {
+        val p = LensInfo.profileLenses(3.2, 0.6, 120.0)
+        assertEquals(listOf(0.6, 1.0, 3.2), p.map { it.ratio })
+        assertEquals("超広角 x0.6・標準 x1・望遠 x3.2", LensInfo.describe(p))
+        assertEquals(listOf(1.0, 3.2), LensInfo.profileLenses(3.2, 1.0, 10.0).map { it.ratio })
+        assertTrue(LensInfo.profileLenses(3.2, 1.0, 3.0).isEmpty())
+        assertTrue(LensInfo.profileLenses(null, 0.6, 10.0).isEmpty())
+        // 2.9 倍は標準のデジタル、3.3 倍は望遠そのまま（ほぼ光学）
+        assertEquals(false, LensInfo.zoomState(p, 3.0, null).optical)
+        assertEquals("望遠", LensInfo.zoomState(p, 3.3, null).lens!!.name)
+        assertEquals(true, LensInfo.zoomState(p, 3.3, null).optical)
+    }
+
+    @Test
+    fun notificationZoomCycles() {
+        val steps = listOf(0.6, 1.0, 2.0, 3.2, 5.0, 10.0)
+        assertEquals(2.0, LensInfo.cycleFrom(steps, 1.0)!!, 1e-9)
+        assertEquals(3.2, LensInfo.cycleFrom(steps, 2.5)!!, 1e-9)
+        // 最大の次は最小へ
+        assertEquals(0.6, LensInfo.cycleFrom(steps, 10.0)!!, 1e-9)
+        assertEquals(0.6, LensInfo.cycleFrom(steps, 12.0)!!, 1e-9)
+        assertNull(LensInfo.cycleFrom(listOf(1.0), 1.0))
+    }
 }
