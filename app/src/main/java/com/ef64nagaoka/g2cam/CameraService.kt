@@ -177,6 +177,13 @@ class CameraService : LifecycleService(), CameraController {
 
         /** 画面の「HDR 録画」の行（HDR がオンのときだけ。0.1.23） */
         fun hdrText(): String? = instance?.let { if (Prefs.hdrVideo(it)) it.hdrSupportText() else null }
+        /** 0.1.27：動画の処理（高品質）とシャッター速度の状態（カメラが動いていなければ null） */
+        fun hqText(): String? = instance?.hqNote?.takeIf { it.isNotEmpty() }
+        fun shutterText(): String? = instance?.shutterNote?.takeIf { it.isNotEmpty() }
+
+        /** Android 16 の AE の優先モード（compileSdk 34 には定数が無いので名前で作る） */
+        val AE_PRIORITY_MODE_KEY: CaptureRequest.Key<Int> = CaptureRequest.Key("android.control.aePriorityMode", Int::class.javaObjectType)
+        val AE_PRIORITY_MODES_KEY: CameraCharacteristics.Key<IntArray> = CameraCharacteristics.Key("android.control.aeAvailablePriorityModes", IntArray::class.java)
 
         /** いまの倍率で、もう上・下に段があるか（画面のボタンを押せるか） */
         fun canZoom(dir: Int): Boolean = instance?.let { it.nextZoomStep(dir) != null } ?: false
@@ -277,6 +284,21 @@ class CameraService : LifecycleService(), CameraController {
     @Volatile private var defaultAperture = 1.8f
     /** いま Camera2CameraControl で掛けている AE の fps 範囲（null = 掛けていない） */
     @Volatile private var appliedLowLight: LowLight.FpsRange? = null
+    /** 0.1.27：録画中に掛けている高品質の処理（案 2）・シャッター速度（案 3。分母、0 はなし）と、Camera2CameraControl に掛けた中身の鍵 */
+    @Volatile private var appliedHq = false
+    @Volatile private var appliedShutter = 0
+    @Volatile private var appliedControlKey = ""
+    /** 高品質の処理で fps が落ちた組み方（向き・fps。このサービスが動いている間は標準のまま） */
+    private val hqDroppedKeys = ConcurrentHashMap<String, String>()
+    @Volatile private var hqGuard: CaptureTuning.HqGuard? = null
+    /** いま束ねている録画の組み方の目標の fps（録画なしは 30） */
+    @Volatile private var boundRecFps = 30
+    /** 録画の組み方を束ねたときの手ブレ補正の使い方（変わったら準備し直す） */
+    @Volatile private var boundStabMode = CaptureTuning.STAB_BOTH
+    @Volatile private var hqNote = ""
+    @Volatile private var shutterNote = ""
+    /** 機能の一覧をログに出したカメラ */
+    private val capsLogged = ConcurrentHashMap<String, Boolean>()
     /** 夜景の拡張が使えるか（向きごと。無い = まだ確かめていない）。束ねられなかったときの理由 */
     private val nightAvailable = ConcurrentHashMap<String, Boolean>()
     private val nightBindFailed = ConcurrentHashMap<String, String>()
@@ -459,6 +481,9 @@ class CameraService : LifecycleService(), CameraController {
     override val armedFpsWanted: Int get() = armed?.tuning?.fpsWanted ?: 0
     override val armedFpsNote: String get() = armed?.tuning?.fpsNote ?: ""
     override val hdrWanted: Boolean get() = Prefs.hdrVideo(this)
+    override val stabMode: String get() = Prefs.stabMode(this)
+    override val hqVideoState: String get() = hqNote.ifEmpty { if (Prefs.hqVideo(this)) "オン" else "オフ" }
+    override val shutterState: String get() = shutterNote.ifEmpty { CaptureTuning.shutterLabel(Prefs.shutterDenom(this)) }
     override val armedHdr: Boolean get() = armed?.tuning?.hdr ?: false
     override val armedHdrNote: String get() = armed?.tuning?.hdrNote ?: ""
     override val armedBitrate: String get() = armed?.tuning?.bitrateLevel ?: ""
@@ -724,12 +749,12 @@ class CameraService : LifecycleService(), CameraController {
                 AppLog.i("設定を反映しました（配信の上限 ${Prefs.streamFps(this)}fps・低照度 ${if (Prefs.lowLightAuto(this)) "オン" else "オフ"}）")
                 // 低照度の設定（オン/オフ・録画・判定の段階）もここで反映する
                 postWork { reconcileLowLight("設定を変えた") }
-                // HDR を切り替えた（0.1.23）：録画の準備をしていれば、新しい設定で準備し直す
+                // HDR・手ブレ補正の使い方を切り替えた（0.1.23・0.1.27）：録画の準備をしていれば、新しい設定で準備し直す
                 postWork {
                     synchronized(recordLock) {
                         val a = armed
                         val req = lastArm
-                        if (a != null && req != null && session == null && a.tuning.hdrWanted != Prefs.hdrVideo(this)) {
+                        if (a != null && req != null && session == null && (a.tuning.hdrWanted != Prefs.hdrVideo(this) || boundStabMode != Prefs.stabMode(this))) {
                             try {
                                 armLocked(req)
                             } catch (e: Exception) {
@@ -1316,6 +1341,7 @@ class CameraService : LifecycleService(), CameraController {
             sensorFpsNow = (total - sensorWinFrames) * 1000.0 / (now - sensorWinStart)
             sensorWinStart = now
             sensorWinFrames = total
+            watchHq(sensorFpsNow, now)
         }
     }
 
@@ -1357,6 +1383,35 @@ class CameraService : LifecycleService(), CameraController {
     }
 
     /** 束ねたカメラのレンズ（物理カメラ）を読む。同じカメラなら読み直さない（束ねた直後に呼ぶ） */
+    /** 端末が外部アプリに出しているカメラの機能を、カメラごとに 1 回ログに出す（0.1.27） */
+    private fun logCaps(id: String, c: CameraCharacteristics) {
+        if (capsLogged.putIfAbsent(id, true) != null) return
+        try {
+            val prio = try {
+                c.get(AE_PRIORITY_MODES_KEY)
+            } catch (e: Exception) {
+                null
+            }
+            AppLog.i(
+                CaptureTuning.capsSummary(
+                    id,
+                    c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL),
+                    c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                    c.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+                    c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES),
+                    c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
+                    c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),
+                    prio,
+                    c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { it.lower..it.upper },
+                    c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { it.lower..it.upper },
+                    c.physicalCameraIds.size,
+                ) + "・Android ${android.os.Build.VERSION.SDK_INT}",
+            )
+        } catch (e: Exception) {
+            AppLog.w("カメラの機能を読めませんでした：${e.message}")
+        }
+    }
+
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun readLenses(cam: Camera) {
         try {
@@ -1364,6 +1419,7 @@ class CameraService : LifecycleService(), CameraController {
             if (id == lensCameraId) return
             val cm = getSystemService(CameraManager::class.java)
             val chars = cm.getCameraCharacteristics(id)
+            logCaps(id, chars)
             val ids = chars.physicalCameraIds
             val list = ArrayList<LensInfo.Physical>()
             for (pid in ids) {
@@ -1496,30 +1552,125 @@ class CameraService : LifecycleService(), CameraController {
             val cam = camera ?: return
             val recCtx = videoCapture != null || session != null || armed != null || bufCur != null
             val want = desiredLowLightRange(cam, recCtx)
-            if (!force && want == appliedLowLight) return
+            // 0.1.27：録画の組み方なら、高品質の処理（案 2）とシャッター速度の固定（案 3）も同じところで掛ける
+            val hq = desiredHq(recCtx)
+            val shutter = desiredShutter(cam, recCtx)
+            val key = "${want ?: "-"}|$hq|$shutter"
+            if (!force && key == appliedControlKey) return
             try {
                 val c2 = Camera2CameraControl.from(cam.cameraControl)
-                if (want == null) {
+                if (want == null && !hq && shutter <= 0) {
                     c2.clearCaptureRequestOptions()
                 } else {
-                    c2.setCaptureRequestOptions(
-                        CaptureRequestOptions.Builder()
-                            .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(want.lower, want.upper))
-                            .build(),
-                    )
+                    val b = CaptureRequestOptions.Builder()
+                    if (want != null) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(want.lower, want.upper))
+                    if (hq) {
+                        b.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                        b.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                        b.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                    }
+                    if (shutter > 0) {
+                        b.setCaptureRequestOption(AE_PRIORITY_MODE_KEY, CaptureTuning.AE_PRIORITY_EXPOSURE_TIME)
+                        b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, CaptureTuning.shutterNs(shutter))
+                    }
+                    c2.setCaptureRequestOptions(b.build())
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "low light control failed", e)
+                Log.w(TAG, "camera control failed", e)
+                AppLog.w("カメラの設定を掛けられませんでした：${e.message}")
                 return
             }
             val prev = appliedLowLight
+            val prevHq = appliedHq
+            val prevShutter = appliedShutter
             appliedLowLight = want
+            appliedHq = hq
+            appliedShutter = shutter
+            appliedControlKey = key
             if (prev != want) {
                 AppLog.i(
                     if (want != null) "低照度：露光を長めにしました（fps $want${if (recCtx) "・録画は${LowLight.videoMinLabel(Prefs.lowLightVideoMin(this))}" else ""}。$why）"
                     else "低照度：露光を元に戻しました（$why）",
                 )
             }
+            if (prevHq != hq) AppLog.i(if (hq) "動画の処理を高品質にしました（ノイズ低減・輪郭・色収差。$why）" else "動画の処理を標準に戻しました（$why）")
+            if (prevShutter != shutter) AppLog.i(if (shutter > 0) "シャッター速度を ${CaptureTuning.shutterLabel(shutter)} に固定しました（$why）" else "シャッター速度を自動に戻しました（$why）")
+            // 高品質の処理の見張りは、掛けた組み方の目標の fps で始め直す
+            hqGuard = if (hq) CaptureTuning.HqGuard(currentRecordFps()) else null
+        }
+    }
+
+    /** 録画の組み方の目標の fps（いま束ねている組み方。録画なしは 30） */
+    private fun currentRecordFps(): Int = boundRecFps
+
+    private fun hqKey(): String = "$facingValue|${currentRecordFps()}"
+
+    /** 高品質の処理を掛けたいか（0.1.27 案 2）：設定オン・録画の組み方・端末の拡張なし・この組み方で fps が落ちたことがない */
+    private fun desiredHq(recCtx: Boolean): Boolean {
+        if (!Prefs.hqVideo(this)) {
+            hqNote = "オフ"
+            return false
+        }
+        if (!recCtx) {
+            hqNote = "オン（録画のときだけ掛けます）"
+            return false
+        }
+        if (extensionBound) {
+            hqNote = "端末の拡張を使っている間は掛けません"
+            return false
+        }
+        // 60fps が出るかを確かめている間は掛けない（確かめたあとに掛け、落ちたら戻す）
+        if (fpsProbing) return false
+        val dropped = hqDroppedKeys[hqKey()]
+        if (dropped != null) {
+            hqNote = "標準に戻しています（$dropped）"
+            return false
+        }
+        hqNote = "高品質で録っています"
+        return true
+    }
+
+    /** 固定したいシャッター速度（分母。0 は掛けない。0.1.27 案 3） */
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun desiredShutter(cam: Camera, recCtx: Boolean): Int {
+        val denom = Prefs.shutterDenom(this)
+        if (denom <= 0) {
+            shutterNote = "オフ"
+            return 0
+        }
+        if (!recCtx) {
+            shutterNote = "${CaptureTuning.shutterLabel(denom)}（録画のときだけ掛けます）"
+            return 0
+        }
+        val info = try {
+            Camera2CameraInfo.from(cam.cameraInfo)
+        } catch (e: Exception) {
+            null
+        }
+        val modes = try {
+            info?.getCameraCharacteristic(AE_PRIORITY_MODES_KEY)
+        } catch (e: Exception) {
+            null
+        }
+        val exp = try {
+            info?.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { it.lower..it.upper }
+        } catch (e: Exception) {
+            null
+        }
+        val why = CaptureTuning.shutterBlockedReason(denom, currentRecordFps(), modes, lowLightActive || extensionBound, exp)
+        shutterNote = if (why == null) "${CaptureTuning.shutterLabel(denom)} に固定" else "${CaptureTuning.shutterLabel(denom)}：$why"
+        return if (why == null) denom else 0
+    }
+
+    /** 届く fps を見て、高品質の処理で fps が落ちていたら標準に戻す（countSensorFrame から 1 秒ごと） */
+    private fun watchHq(fps: Double, now: Long) {
+        val g = hqGuard ?: return
+        if (!appliedHq || session == null || appliedLowLight != null || fpsProbing) return
+        if (g.feed(fps, now)) {
+            val why = "録画中に ${fmt1(fps)}fps まで落ちたため"
+            hqDroppedKeys[hqKey()] = why
+            AppLog.w("動画の処理を高品質にすると fps が落ちるので、標準に戻します（$why。目標 ${currentRecordFps()}fps）")
+            postWork { reconcileLowLight("fps が落ちた") }
         }
     }
 
@@ -1547,6 +1698,10 @@ class CameraService : LifecycleService(), CameraController {
         synchronized(lowLightLock) {
             lowLightDetector.reset()
             appliedLowLight = null
+            appliedHq = false
+            appliedShutter = 0
+            appliedControlKey = ""
+            hqGuard = null
         }
         lowLightEv = Double.NaN
         exposureLabel = ""
@@ -1732,6 +1887,7 @@ class CameraService : LifecycleService(), CameraController {
             videoCapture = null
 
             val ois = Prefs.stabilization(this) && oisSupported()
+            boundRecFps = spec?.fps ?: 30
             val analysisBuilder = ImageAnalysis.Builder()
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
@@ -2377,7 +2533,7 @@ class CameraService : LifecycleService(), CameraController {
      * 束ね直した結果を返す（頼まれた fps は 60 のまま、実際は 30、理由つき）
      */
     private fun downgrade60Locked(quality: String, still: Boolean, bitrate: String, why: String): Bound {
-        val key = Prefs.plan60Key(facingValue, if (Prefs.hdrVideo(this) && hdrUnsupportedReason(qualityOf(quality)) == null) "$quality+hdr" else quality, still, Prefs.stabilization(this))
+        val key = Prefs.plan60Key(facingValue, if (Prefs.hdrVideo(this) && hdrUnsupportedReason(qualityOf(quality)) == null) "$quality+hdr" else quality, still, Prefs.stabilization(this) && Prefs.stabMode(this) != CaptureTuning.STAB_OIS)
         plan60Failed[key] = "60fps では録画を始められませんでした（30fps で録ります）"
         Prefs.clearPlan60(this, key)
         AppLog.i("60fps の組み方で録画を始められないので、30fps に戻します（$why）")
@@ -2404,7 +2560,9 @@ class CameraService : LifecycleService(), CameraController {
         nightWanted = false
         val want = qualityOf(quality)
         val wantShort = shortSideOf(want)
-        val stabOn = Prefs.stabilization(this)
+        // 電子式の手ブレ補正を使うか：手ブレ補正オン、かつ「光学式だけ」でない（0.1.27 案 1。光学式は finishBind で別に掛ける）
+        val stabOn = Prefs.stabilization(this) && Prefs.stabMode(this) != CaptureTuning.STAB_OIS
+        boundStabMode = Prefs.stabMode(this)
         val wantFps = VideoTuning.fpsOf(fps)
         val level = VideoTuning.levelOf(bitrate)
         val tried = ArrayList<String>()
@@ -2527,7 +2685,7 @@ class CameraService : LifecycleService(), CameraController {
         val tuning = Tuning(wantFps, level, useFps, targetBps, fpsNote, hdrWanted, hdr, if (hdrWanted && !hdr) hdrNote else "")
         if (hdrWanted && !hdr && hdrNote.isNotEmpty()) AppLog.i("HDR は使いません：$hdrNote")
         recordResLabel = if (vc != null) {
-            "${resolution.ifEmpty { "不明" }}・${useFps}fps${if (hdr) "・HDR" else ""}・細かさ ${VideoTuning.label(level)}${if (targetBps > 0) "（目標 ${VideoTuning.mbpsLabel(targetBps.toLong())}）" else ""}" +
+            "${resolution.ifEmpty { "不明" }}・${useFps}fps${if (hdr) "・HDR" else ""}${if (Prefs.stabilization(this) && !stabOn) "・手ブレ 光学のみ" else ""}・細かさ ${VideoTuning.label(level)}${if (targetBps > 0) "（目標 ${VideoTuning.mbpsLabel(targetBps.toLong())}）" else ""}" +
                 "（頼んだ画質 $quality・fps $wantFps${if (fpsNote.isNotEmpty()) "：$fpsNote" else ""}。試した組み方: ${tried.joinToString(" / ")}）"
         } else {
             "録画できません（${tried.joinToString(" / ")}）"

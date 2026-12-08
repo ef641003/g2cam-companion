@@ -29,6 +29,9 @@ object Prefs {
     private const val KEY_LOW_LIGHT_LEVEL = "lowLightLevel"
     private const val KEY_LAST_REC = "lastRecordOptions"
     private const val KEY_HDR_VIDEO = "hdrVideo"
+    private const val KEY_STAB_MODE = "stabMode"
+    private const val KEY_HQ_VIDEO = "hqVideo"
+    private const val KEY_SHUTTER = "shutterDenom"
 
     private fun sp(context: Context) = context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
@@ -216,6 +219,27 @@ object Prefs {
 
     fun setHdrVideo(context: Context, on: Boolean) {
         sp(context).edit().putBoolean(KEY_HDR_VIDEO, on).apply()
+    }
+
+    /** 録画の手ブレ補正の使い方（0.1.27。CaptureTuning.STAB_BOTH ＝これまでどおり／STAB_OIS ＝光学式だけ） */
+    fun stabMode(context: Context): String = CaptureTuning.stabModeOf(sp(context).getString(KEY_STAB_MODE, CaptureTuning.STAB_BOTH))
+
+    fun setStabMode(context: Context, v: String) {
+        sp(context).edit().putString(KEY_STAB_MODE, CaptureTuning.stabModeOf(v)).apply()
+    }
+
+    /** 録画中の映像の処理（ノイズ低減・輪郭・色収差）を高品質にする（0.1.27。既定オン。fps が落ちたら自動で標準に戻す） */
+    fun hqVideo(context: Context): Boolean = sp(context).getBoolean(KEY_HQ_VIDEO, true)
+
+    fun setHqVideo(context: Context, on: Boolean) {
+        sp(context).edit().putBoolean(KEY_HQ_VIDEO, on).apply()
+    }
+
+    /** 録画中のシャッター速度の固定（0.1.27。分母。0 はオフ＝既定） */
+    fun shutterDenom(context: Context): Int = CaptureTuning.shutterOf(sp(context).getInt(KEY_SHUTTER, 0))
+
+    fun setShutterDenom(context: Context, v: Int) {
+        sp(context).edit().putInt(KEY_SHUTTER, CaptureTuning.shutterOf(v)).apply()
     }
 
     /**

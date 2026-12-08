@@ -232,6 +232,10 @@ interface CameraController {
     val armedFpsNote: String
     /** HDR（0.1.23） */
     val hdrWanted: Boolean
+    /** 0.1.27：手ブレ補正の使い方・動画の処理（高品質）・シャッター速度の状態（コンパニオンの設定と、いまの状態の一言） */
+    val stabMode: String
+    val hqVideoState: String
+    val shutterState: String
     val armedHdr: Boolean
     val armedHdrNote: String
     val armedBitrate: String
@@ -474,6 +478,9 @@ class CompanionServer(private val camera: CameraController, port: Int) : NanoHTT
             .put("armedFpsNote", camera.armedFpsNote)
             // HDR（0.1.23）：コンパニオンの設定でオンか・準備した組み方が HDR か・使えなかった理由
             .put("hdrWanted", camera.hdrWanted)
+            .put("stabMode", camera.stabMode)
+            .put("hqVideo", camera.hqVideoState)
+            .put("shutter", camera.shutterState)
             .put("armedHdr", camera.armedHdr)
             .put("armedHdrNote", camera.armedHdrNote)
             .put("armedBitrate", camera.armedBitrate)

@@ -490,6 +490,45 @@ class MainActivity : Activity() {
             isChecked = Prefs.stabilization(this@MainActivity)
             setOnCheckedChangeListener { _, checked -> Prefs.setStabilization(this@MainActivity, checked) }
         })
+        // ── 0.1.27：より鮮明に録る（案 1・2・3） ──
+        val prefsChanged = {
+            if (CameraService.running) {
+                startService(Intent(this@MainActivity, CameraService::class.java).setAction(CameraService.ACTION_PREFS_CHANGED))
+            }
+        }
+        addChoice(
+            root, "録画の手ブレ補正（手ブレ補正を使うときの組み方）",
+            listOf(
+                "光学式＋電子式（これまでどおり。揺れに一番強い）（既定）",
+                "光学式だけ（電子式の切り取りが無いぶん細かく録れる。歩きながらだと揺れが残る。60fps も通りやすい）",
+            ),
+            intArrayOf(0, 1), if (Prefs.stabMode(this) == CaptureTuning.STAB_OIS) 1 else 0,
+        ) {
+            Prefs.setStabMode(this, if (it == 1) CaptureTuning.STAB_OIS else CaptureTuning.STAB_BOTH)
+            prefsChanged()
+        }
+        root.addView(CheckBox(this).apply {
+            text = "録画中の映像の処理（ノイズ低減・輪郭・色収差の補正）を高品質にする（既定オン。録画中に fps が落ちたら、その組み方では自動で標準に戻す。画質・fps は下げない）"
+            isChecked = Prefs.hqVideo(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                Prefs.setHqVideo(this@MainActivity, checked)
+                prefsChanged()
+            }
+        })
+        addChoice(
+            root, "録画中のシャッター速度を固定（動きのブレを減らす。明るさは ISO で合わせる。暗いときは自動のまま）",
+            CaptureTuning.SHUTTERS.map { CaptureTuning.shutterLabel(it) + if (it == 0) "（既定）" else "" },
+            CaptureTuning.SHUTTERS, Prefs.shutterDenom(this),
+        ) {
+            Prefs.setShutterDenom(this, it)
+            prefsChanged()
+        }
+        root.addView(TextView(this).apply {
+            text = "・シャッター速度の固定は Android 16 の機能です。端末が対応していないときは上の「シャッター速度」の行に理由が出ます\n" +
+                "・端末がアプリに出している機能（ノイズ低減・手ブレ補正・優先モードなど）は、カメラを開いたときにログに出します"
+            textSize = 13f
+            setPadding(0, dp(2), 0, dp(8))
+        })
         root.addView(CheckBox(this).apply {
             text = "録画を HDR（10bit HLG）で録る（逆光・夜景で白飛び・黒つぶれが減る。H.265 になるので、PC・SNS によっては色が薄く見える・再生できないことがある。発熱が増える。" +
                 "60fps と両立しないときは HDR を優先して 30fps、画質は下げない。使えないときは通常の録画）。反映は次の録画から"
@@ -737,6 +776,9 @@ class MainActivity : Activity() {
         // 0.1.20：レンズの倍率（光学の段）と、録画の組み方（実際の解像度・fps・細かさ）
         CameraService.lensText()?.let { lines.add("レンズ：$it") }
         CameraService.hdrText()?.let { lines.add("HDR 録画：$it") }
+        lines.add("手ブレ補正：" + if (!Prefs.stabilization(this)) "オフ" else CaptureTuning.stabLabel(Prefs.stabMode(this)))
+        lines.add("動画の処理：" + (CameraService.hqText() ?: if (Prefs.hqVideo(this)) "高品質（録画のときだけ）" else "標準"))
+        lines.add("シャッター速度：" + (CameraService.shutterText() ?: CaptureTuning.shutterLabel(Prefs.shutterDenom(this))))
         CameraService.recordPlanText()?.let { lines.add("録画の組み方：${if (it.length > 160) it.take(160) + "…" else it}") }
         lines.add("カメラ権限：" + if (camera) "OK" else "未許可")
         lines.add("録画の音声（マイク）：" + if (mic) "OK" else "未許可（無音で録画。許可はアプリ情報から）")
